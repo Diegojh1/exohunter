@@ -122,7 +122,7 @@ class ExoHunter:
     PERIODO_MAX_DIAS = 20.0
     N_PERIODOS_BLS = 5000          # Resolución del periodograma
     DURACION_MIN_HORAS = 0.5
-    DURACION_MAX_HORAS = 12.0
+    DURACION_MAX_HORAS = 10.0   # Debe ser < PERIODO_MIN_DIAS * 24 = 12 h para que BLS no falle
 
     def analizar_estrella(self, tic_id: str) -> CandidatoExoplaneta:
         """
@@ -259,9 +259,17 @@ class ExoHunter:
         """
         print("  → Aplanando curva de luz (removiendo variaciones estelares)...")
 
-        # window_length debe ser impar; ~0.75 días en unidades de cadencia TESS (2 min ≈ 720 puntos/día)
+        # Para curvas muy largas (>400k puntos, ej. cadencia 20s o muchos sectores),
+        # binear a 10 min preserva tránsitos (mínimo 30 min de duración) y es ~30x más rápido.
+        if len(lc) > 400_000:
+            lc = lc.bin(time_bin_size=10.0 / 1440.0)   # 10 min en días
+            window_length = 79   # 79 × 10 min ≈ 13 horas (impar)
+            print(f"  → Reducida a {len(lc)} puntos (bin 10 min para eficiencia)")
+        else:
+            window_length = 401  # 401 × 2 min ≈ 13 horas (cadencia estándar TESS 2 min)
+
         lc_flat, tendencia = lc.flatten(
-            window_length=401,     # Ventana del filtro Savitzky-Golay (≈ 13 horas para cadencia de 2 min)
+            window_length=window_length,
             return_trend=True,
             niters=3,              # Iteraciones de sigma-clipping durante el ajuste
             sigma=3.0,             # Umbral de sigma para outliers
