@@ -2,8 +2,13 @@
 hunter.py — Lógica principal del pipeline de detección de exoplanetas.
 
 Descarga curvas de luz reales del telescopio TESS (NASA) usando lightkurve,
-limpia la señal, aplica BLS para detectar tránsitos periódicos y genera
+limpia la señal, aplica BLS para detectar tránsitos periódicos, realiza
+validaciones para descartar falsas alarmas (eclipses binarios) y genera
 visualizaciones diagnósticas para cada estrella analizada.
+
+Validaciones implementadas:
+  • Eclipse secundario — señal de binaria eclipsante (EB)
+  • Asimetría odd/even — tránsitos alternos con diferente profundidad
 """
 
 import os
@@ -42,12 +47,15 @@ class CandidatoExoplaneta:
     tic_id: str
     sector: int
     periodo_dias: float
-    profundidad_ppm: float       # Profundidad del tránsito en partes por millón
+    profundidad_ppm: float          # Profundidad del tránsito en partes por millón
     duracion_horas: float
-    tiempo_central_bjd: float    # Tiempo del primer tránsito (BJD - 2457000)
-    potencia_bls: float          # Potencia máxima del periodograma BLS
-    snr: float                   # Relación señal/ruido estimada
+    tiempo_central_bjd: float       # Tiempo del primer tránsito (BJD - 2457000)
+    potencia_bls: float             # Potencia máxima del periodograma BLS
+    snr: float                      # Relación señal/ruido estimada
     n_transitos_esperados: int
+    # ── Flags de validación (False = limpio = bueno) ──────────────────────────
+    eclipse_secundario: bool = False  # True → posible binaria eclipsante
+    asimetria_odd_even: float = 0.0   # >0.5 → tránsitos impares ≠ pares (sospechoso)
     exito: bool = True
     error_msg: str = ""
     archivos_graficas: list = field(default_factory=list)
@@ -55,15 +63,41 @@ class CandidatoExoplaneta:
     def probabilidad_score(self) -> float:
         """
         Puntuación heurística de 0-100 que estima la probabilidad de que
-        el candidato sea un tránsito real. Combina SNR y potencia BLS.
-        Un SNR > 7 y alta potencia BLS son indicadores positivos.
+        la señal sea un tránsito planetario real y no una falsa alarma.
+
+        Componentes positivos (máx. 80 pts):
+          • SNR del tránsito          → hasta 40 pts
+          • Potencia BLS              → hasta 25 pts
+          • Nº de tránsitos vistos    → hasta 15 pts
+
+        Bonificación por validación limpia (máx. 20 pts):
+          • Sin eclipse secundario Y asimetría odd/even < 0.2 → +20 pts
+
+        Penalizaciones:
+          • Eclipse secundario detectado              → -30 pts
+          • Asimetría odd/even elevada (posible 2×P)  → hasta -20 pts
         """
         if not self.exito:
             return 0.0
-        score_snr = min(self.snr / 15.0, 1.0) * 50          # Hasta 50 puntos por SNR
-        score_bls = min(self.potencia_bls / 500.0, 1.0) * 30  # Hasta 30 puntos por potencia
-        score_transitos = min(self.n_transitos_esperados / 3.0, 1.0) * 20  # Hasta 20 por nº de tránsitos
-        return round(score_snr + score_bls + score_transitos, 2)
+
+        score_snr       = min(self.snr / 15.0, 1.0) * 40
+        score_bls       = min(self.potencia_bls / 500.0, 1.0) * 25
+        score_transitos = min(self.n_transitos_esperados / 3.0, 1.0) * 15
+
+        # Bonificación si pasa ambas validaciones sin alertas
+        bonus_validacion = 20.0 if (
+            not self.eclipse_secundario and self.asimetria_odd_even < 0.2
+        ) else 0.0
+
+        # Penalizaciones por señales de binaria eclipsante
+        penalizacion_eclipse  = 30.0 if self.eclipse_secundario else 0.0
+        penalizacion_odd_even = min(self.asimetria_odd_even * 20.0, 20.0)
+
+        total = (score_snr + score_bls + score_transitos
+                 + bonus_validacion
+                 - penalizacion_eclipse
+                 - penalizacion_odd_even)
+        return max(0.0, round(total, 2))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -116,10 +150,19 @@ class ExoHunter:
                 self._aplicar_bls(lc_limpia)
 
             # Calcular métricas derivadas
-            duracion_horas = duracion_dias * 24.0
+            duracion_horas  = duracion_dias * 24.0
             profundidad_ppm = profundidad * 1e6
-            snr = self._calcular_snr(lc_limpia, periodo, t0, duracion_dias)
+            snr        = self._calcular_snr(lc_limpia, periodo, t0, duracion_dias)
             n_transitos = self._contar_transitos_esperados(lc_limpia, periodo)
+
+            # Validaciones para descartar falsas alarmas
+            print("  → Validando señal (eclipse secundario, odd/even)...")
+            hay_eclipse_sec = self._verificar_eclipse_secundario(
+                lc_limpia, periodo, t0, duracion_dias, profundidad
+            )
+            asimetria = self._verificar_odd_even(lc_limpia, periodo, t0, duracion_dias)
+            if not hay_eclipse_sec and asimetria < 0.2:
+                print("  → Validaciones OK — sin señales de binaria eclipsante")
 
             # Paso 5 y 6: Visualizaciones
             archivos = self._generar_visualizaciones(
@@ -137,6 +180,8 @@ class ExoHunter:
                 potencia_bls=round(potencia_bls, 2),
                 snr=round(snr, 2),
                 n_transitos_esperados=n_transitos,
+                eclipse_secundario=hay_eclipse_sec,
+                asimetria_odd_even=round(asimetria, 3),
                 exito=True,
                 archivos_graficas=archivos,
             )
@@ -319,6 +364,118 @@ class ExoHunter:
         span = tiempo.max() - tiempo.min()
         return max(0, int(span / periodo))
 
+    # ── Validación: eclipse secundario ────────────────────────────────────────
+    def _verificar_eclipse_secundario(
+        self, lc, periodo: float, t0: float,
+        duracion_dias: float, profundidad: float
+    ) -> bool:
+        """
+        Busca un eclipse secundario en la fase 0.5 (media órbita desde el tránsito).
+
+        En un sistema de binarias eclipsantes (EB), ambas estrellas producen
+        bajadas de flujo: el eclipse principal (fase 0) y uno secundario (fase 0.5).
+        Un exoplaneta real NO produce eclipse secundario detectable en TESS.
+
+        Criterios para marcar como sospechoso:
+          • SNR del posible eclipse secundario > 3σ
+          • Profundidad del secundario > 10% del tránsito principal
+        """
+        tiempo = lc.time.value
+        flujo  = lc.flux.value
+
+        # Tiempo central del eclipse secundario esperado (fase 0.5)
+        t0_sec = t0 + periodo / 2.0
+
+        # Fase relativa al eclipse secundario
+        fase_sec = ((tiempo - t0_sec) % periodo) / periodo
+        fase_sec[fase_sec > 0.5] -= 1.0
+
+        # Fase relativa al tránsito principal (para definir zona fuera del tránsito)
+        fase_pri = ((tiempo - t0) % periodo) / periodo
+        fase_pri[fase_pri > 0.5] -= 1.0
+
+        ancho_medio = 1.5 * duracion_dias / periodo
+        en_secundario  = np.abs(fase_sec) < ancho_medio
+        fuera_principal = np.abs(fase_pri) > (3.0 * ancho_medio)
+
+        if en_secundario.sum() < 3:
+            return False
+
+        mascara_base = fuera_principal & ~en_secundario
+        flujo_base = flujo[mascara_base] if mascara_base.sum() > 5 else flujo[fuera_principal]
+
+        if len(flujo_base) == 0:
+            return False
+
+        prof_sec = np.median(flujo_base) - np.median(flujo[en_secundario])
+        ruido    = np.std(flujo_base)
+        snr_sec  = prof_sec / ruido if ruido > 0 else 0.0
+
+        sospechoso = (snr_sec > 3.0) and (prof_sec > 0.10 * profundidad)
+        if sospechoso:
+            print(
+                f"  [ALERTA] Eclipse secundario detectado "
+                f"(SNR={snr_sec:.1f}, prof={prof_sec*1e6:.0f} ppm) "
+                f"→ posible binaria eclipsante"
+            )
+        return sospechoso
+
+    # ── Validación: asimetría odd/even ────────────────────────────────────────
+    def _verificar_odd_even(
+        self, lc, periodo: float, t0: float, duracion_dias: float
+    ) -> float:
+        """
+        Compara la profundidad de tránsitos de número impar vs par.
+
+        En una binaria eclipsante con periodo detectado P (que en realidad
+        tiene periodo 2P), los tránsitos alternos corresponden a eclipses
+        de distintas estrellas y tienen diferente profundidad.
+        Un exoplaneta real produce tránsitos idénticos en todos los órdenes.
+
+        Returns:
+            Asimetría normalizada: 0.0 = perfectamente iguales,
+            >0.5 = diferencia significativa (sospechoso de EB con P doble)
+        """
+        tiempo = lc.time.value
+        flujo  = lc.flux.value
+
+        # Fase relativa al tránsito principal
+        fase = ((tiempo - t0) % periodo) / periodo
+        fase[fase > 0.5] -= 1.0
+
+        # Índice ordinal de tránsito de cada punto
+        n_transito = np.floor((tiempo - t0) / periodo).astype(int)
+
+        ancho_medio   = 1.5 * duracion_dias / periodo
+        en_transito   = np.abs(fase) < ancho_medio
+        fuera_transito = ~en_transito
+
+        if en_transito.sum() < 6:
+            return 0.0
+
+        flujo_base = np.median(flujo[fuera_transito]) if fuera_transito.sum() > 5 else 1.0
+
+        impares = en_transito & (n_transito % 2 == 1)
+        pares   = en_transito & (n_transito % 2 == 0)
+
+        if impares.sum() < 3 or pares.sum() < 3:
+            return 0.0
+
+        prof_impar = flujo_base - np.median(flujo[impares])
+        prof_par   = flujo_base - np.median(flujo[pares])
+        prof_media = (prof_impar + prof_par) / 2.0
+
+        if prof_media <= 0:
+            return 0.0
+
+        asimetria = abs(prof_impar - prof_par) / prof_media
+        if asimetria > 0.5:
+            print(
+                f"  [ALERTA] Asimetría odd/even = {asimetria:.2f} "
+                f"→ posible EB con periodo 2× el detectado"
+            )
+        return float(asimetria)
+
     # ── Pasos 5 y 6: Visualizaciones ─────────────────────────────────────────
     def _generar_visualizaciones(
         self, tic_id, sector, lc_original, lc_limpia,
@@ -465,20 +622,35 @@ class ExoHunter:
     # ── Reporte en consola ────────────────────────────────────────────────────
     def _imprimir_reporte(self, c: CandidatoExoplaneta):
         """Imprime un reporte detallado del candidato en la consola."""
-        print(f"\n  ┌{'─'*48}┐")
-        print(f"  │  REPORTE DEL CANDIDATO: {c.tic_id:<22}│")
-        print(f"  ├{'─'*48}┤")
-        print(f"  │  Sector(es) TESS    : {c.sector:<26}│")
-        print(f"  │  Periodo orbital    : {c.periodo_dias:.6f} días{' '*14}│")
-        print(f"  │  Periodo orbital    : {c.periodo_dias * 24:.4f} horas{' '*14}│")
-        print(f"  │  Profundidad tráns. : {c.profundidad_ppm:.1f} ppm{' '*19}│")
-        print(f"  │  Duración tránsito  : {c.duracion_horas:.3f} horas{' '*15}│")
-        print(f"  │  Tiempo central     : BJD {c.tiempo_central_bjd:.4f}{' '*12}│")
-        print(f"  │  Potencia BLS máx.  : {c.potencia_bls:.2f}{' '*25}│")
-        print(f"  │  SNR estimado       : {c.snr:.2f}{' '*25}│")
-        print(f"  │  Nº tránsitos esp.  : {c.n_transitos_esperados:<26}│")
-        print(f"  │  Score probabilidad : {c.probabilidad_score():.2f} / 100{' '*16}│")
-        print(f"  └{'─'*48}┘")
+        # Iconos de estado para los flags de validación
+        icono_eclipse = "⚠ SÍ (posible EB)" if c.eclipse_secundario else "OK"
+        icono_odd_even = (
+            f"⚠ {c.asimetria_odd_even:.2f} (sospechoso)"
+            if c.asimetria_odd_even > 0.5
+            else f"OK ({c.asimetria_odd_even:.2f})"
+        )
+
+        print(f"\n  ┌{'─'*52}┐")
+        print(f"  │  REPORTE DEL CANDIDATO: {c.tic_id:<26}│")
+        print(f"  ├{'─'*52}┤")
+        print(f"  │  Sector(es) TESS       : {str(c.sector):<25}│")
+        print(f"  │  Periodo orbital       : {c.periodo_dias:.6f} días{' '*17}│")
+        print(f"  │  Periodo orbital       : {c.periodo_dias * 24:.4f} horas{' '*17}│")
+        print(f"  │  Profundidad tránsito  : {c.profundidad_ppm:.1f} ppm{' '*22}│")
+        print(f"  │  Duración tránsito     : {c.duracion_horas:.3f} horas{' '*18}│")
+        print(f"  │  Tiempo central (BJD)  : {c.tiempo_central_bjd:.4f}{' '*19}│")
+        print(f"  │  Potencia BLS máx.     : {c.potencia_bls:.2f}{' '*28}│")
+        print(f"  │  SNR estimado          : {c.snr:.2f}{' '*28}│")
+        print(f"  │  Nº tránsitos esperados: {c.n_transitos_esperados:<25}│")
+        print(f"  ├{'─'*52}┤")
+        print(f"  │  VALIDACIONES:{'':37}│")
+        print(f"  │  Eclipse secundario    : {icono_eclipse:<25}│")
+        print(f"  │  Asimetría odd/even    : {icono_odd_even:<25}│")
+        print(f"  ├{'─'*52}┤")
+        score = c.probabilidad_score()
+        barra = "█" * int(score / 5) + "░" * (20 - int(score / 5))
+        print(f"  │  Score probabilidad    : {score:.1f}/100  {barra}│")
+        print(f"  └{'─'*52}┘")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -511,6 +683,9 @@ def analizar_y_exportar(lista_tic: list, ruta_csv: str = "candidatos.csv") -> pd
             "Potencia_BLS": candidato.potencia_bls,
             "SNR": candidato.snr,
             "N_transitos_esperados": candidato.n_transitos_esperados,
+            # Flags de validación
+            "Eclipse_secundario": candidato.eclipse_secundario,
+            "Asimetria_odd_even": candidato.asimetria_odd_even,
             "Score_probabilidad": candidato.probabilidad_score(),
             "Exito": candidato.exito,
             "Error": candidato.error_msg,

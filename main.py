@@ -1,22 +1,30 @@
 """
 main.py — Punto de entrada del pipeline ExoHunter.
 
-Uso:
-    python main.py                    # Analiza la lista predeterminada de estrellas TIC
-    python main.py TIC123 TIC456 ...  # Analiza IDs personalizados pasados como argumentos
+Modos de uso:
+  python main.py
+      → Analiza la lista predeterminada de estrellas TIC
 
-El pipeline descarga datos reales del telescopio TESS (NASA), detecta posibles
-tránsitos de exoplanetas usando el algoritmo BLS y exporta los resultados a
-candidatos.csv junto con visualizaciones diagnósticas en la carpeta outputs/.
+  python main.py 144065872 261136679
+      → Analiza los IDs TIC indicados
+
+  python main.py --buscar-objetivos
+      → Modo automático: busca enanas M en el catálogo TIC que no estén
+        en la lista TOI de NASA y los analiza (mayor probabilidad de descubrir algo nuevo)
+
+  python main.py --buscar-objetivos --cvz --n 20
+      → Igual pero solo en Zonas de Visión Continua y con 20 estrellas
 """
 
 import sys
 import time
+import argparse
 import pandas as pd
+
 from hunter import analizar_y_exportar
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Configuración: lista de estrellas TIC a analizar
+# Configuración predeterminada
 # ─────────────────────────────────────────────────────────────────────────────
 ESTRELLAS_PREDETERMINADAS = [
     "TIC 144065872",
@@ -32,12 +40,12 @@ def banner():
     print()
     print("╔══════════════════════════════════════════════════════════╗")
     print("║           E X O H U N T E R  —  NASA TESS               ║")
-    print("║      Pipeline de Detección de Exoplanetas v1.0           ║")
+    print("║      Pipeline de Detección de Exoplanetas v2.0           ║")
+    print("╠══════════════════════════════════════════════════════════╣")
+    print("║  • BLS para detección de tránsitos                       ║")
+    print("║  • Validación: eclipse secundario + odd/even             ║")
+    print("║  • Modo búsqueda: enanas M sin TOI conocido              ║")
     print("╚══════════════════════════════════════════════════════════╝")
-    print()
-    print("  Datos reales del telescopio TESS (NASA/MIT)")
-    print("  Algoritmo BLS (Box Least Squares) para detección de tránsitos")
-    print("  Visualizaciones guardadas en: outputs/")
     print()
 
 
@@ -58,17 +66,22 @@ def resumen_final(df: pd.DataFrame):
     print()
 
     if len(exitosos) > 0:
-        print("  Ranking de candidatos (por score de probabilidad):")
-        print(f"  {'#':<3} {'TIC ID':<20} {'Periodo (d)':<14} {'Profund. (ppm)':<16} {'SNR':<8} {'Score':<8}")
-        print(f"  {'─'*3} {'─'*20} {'─'*14} {'─'*16} {'─'*8} {'─'*8}")
+        print("  Ranking de candidatos (ordenados por score de probabilidad):")
+        print(
+            f"  {'#':<3} {'TIC ID':<18} {'Periodo(d)':<12} "
+            f"{'Depth(ppm)':<12} {'SNR':<7} {'Ecl.Sec':<9} {'Score'}"
+        )
+        print(f"  {'─'*3} {'─'*18} {'─'*12} {'─'*12} {'─'*7} {'─'*9} {'─'*7}")
 
-        for i, (_, fila) in enumerate(exitosos.iterrows(), start=1):
+        for i, (_, f) in enumerate(exitosos.iterrows(), start=1):
+            ecl = "⚠ Sí" if f.get("Eclipse_secundario", False) else "OK"
             print(
-                f"  {i:<3} {fila['TIC_ID']:<20} "
-                f"{fila['Periodo_dias']:<14.5f} "
-                f"{fila['Profundidad_ppm']:<16.1f} "
-                f"{fila['SNR']:<8.2f} "
-                f"{fila['Score_probabilidad']:<8.2f}"
+                f"  {i:<3} {f['TIC_ID']:<18} "
+                f"{f['Periodo_dias']:<12.5f} "
+                f"{f['Profundidad_ppm']:<12.1f} "
+                f"{f['SNR']:<7.2f} "
+                f"{ecl:<9} "
+                f"{f['Score_probabilidad']:.2f}"
             )
 
     if len(fallidos) > 0:
@@ -77,41 +90,121 @@ def resumen_final(df: pd.DataFrame):
         for _, fila in fallidos.iterrows():
             print(f"    • {fila['TIC_ID']}: {fila['Error']}")
 
-    # Mostrar el mejor candidato con detalle
+    # Detalle del mejor candidato
     if len(exitosos) > 0:
         mejor = exitosos.iloc[0]
         print()
         print("  ★ MEJOR CANDIDATO A EXOPLANETA:")
-        print(f"    ID       : {mejor['TIC_ID']}")
-        print(f"    Periodo  : {mejor['Periodo_dias']:.5f} días ({mejor['Periodo_dias']*24:.3f} horas)")
-        print(f"    Tránsito : {mejor['Profundidad_ppm']:.1f} ppm de profundidad, {mejor['Duracion_horas']:.3f} h de duración")
-        print(f"    SNR      : {mejor['SNR']:.2f}")
-        print(f"    Score    : {mejor['Score_probabilidad']:.2f} / 100")
-        print(f"    Gráficas : {mejor['Graficas']}")
+        print(f"    ID         : {mejor['TIC_ID']}")
+        print(f"    Periodo    : {mejor['Periodo_dias']:.5f} d  ({mejor['Periodo_dias']*24:.3f} h)")
+        print(f"    Profund.   : {mejor['Profundidad_ppm']:.1f} ppm")
+        print(f"    Duración   : {mejor['Duracion_horas']:.3f} h")
+        print(f"    SNR        : {mejor['SNR']:.2f}")
+        print(f"    Ecl. sec.  : {'Sí (⚠)' if mejor.get('Eclipse_secundario', False) else 'No (OK)'}")
+        print(f"    Odd/even   : {mejor.get('Asimetria_odd_even', 0):.3f}")
+        print(f"    Score      : {mejor['Score_probabilidad']:.2f} / 100")
+        print(f"    Gráficas   : {mejor['Graficas']}")
 
     print()
     print(f"  Resultados completos en: {RUTA_CSV_SALIDA}")
     print()
 
 
-def main():
-    """Función principal: parsea argumentos, lanza el pipeline y muestra el resumen."""
-    banner()
+def parsear_argumentos():
+    """Define y parsea los argumentos de la línea de comandos."""
+    parser = argparse.ArgumentParser(
+        description="ExoHunter — Detección de exoplanetas con datos TESS/NASA",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Ejemplos:
+  python main.py
+  python main.py 144065872 261136679 349488688
+  python main.py --buscar-objetivos
+  python main.py --buscar-objetivos --cvz --n 15
+        """,
+    )
 
-    # Leer IDs TIC desde la línea de comandos o usar los predeterminados
-    if len(sys.argv) > 1:
-        lista_tic = [arg if arg.startswith("TIC ") else f"TIC {arg}" for arg in sys.argv[1:]]
-        print(f"  Estrellas a analizar (argumento CLI):")
+    parser.add_argument(
+        "tic_ids",
+        nargs="*",
+        help="IDs TIC a analizar (sin el prefijo 'TIC'). Ej: 144065872 261136679",
+    )
+    parser.add_argument(
+        "--buscar-objetivos",
+        action="store_true",
+        help=(
+            "Modo búsqueda automática: consulta el catálogo TIC para encontrar "
+            "enanas M que no estén en la lista TOI de NASA."
+        ),
+    )
+    parser.add_argument(
+        "--cvz",
+        action="store_true",
+        help="(Requiere --buscar-objetivos) Solo estrellas en Zonas de Visión Continua.",
+    )
+    parser.add_argument(
+        "--n",
+        type=int,
+        default=10,
+        metavar="N",
+        help="(Requiere --buscar-objetivos) Número de estrellas a seleccionar (default: 10).",
+    )
+    parser.add_argument(
+        "--tmag-max",
+        type=float,
+        default=13.0,
+        help="Magnitud TESS máxima para búsqueda (default: 13.0).",
+    )
+    return parser.parse_args()
+
+
+def main():
+    """Función principal."""
+    banner()
+    args = parsear_argumentos()
+    t_inicio = time.time()
+
+    # ── Modo 1: Búsqueda automática de enanas M sin TOI ───────────────────────
+    if args.buscar_objetivos:
+        # Importar aquí para no ralentizar arranques normales
+        from target_selector import descargar_lista_toi, buscar_enanas_m_sin_toi
+
+        print("  MODO: Búsqueda automática de nuevos candidatos")
+        print("  ─────────────────────────────────────────────")
+        print()
+
+        toi_conocidos = descargar_lista_toi()
+
+        lista_tic = buscar_enanas_m_sin_toi(
+            n_estrellas=args.n,
+            tmag_max=args.tmag_max,
+            solo_cvz=args.cvz,
+            toi_conocidos=toi_conocidos,
+        )
+
+        if not lista_tic:
+            print("\n  [ERROR] No se encontraron objetivos con los criterios dados.")
+            print("  Prueba con --tmag-max 15 o sin el flag --cvz.")
+            return
+
+    # ── Modo 2: IDs específicos por CLI ───────────────────────────────────────
+    elif args.tic_ids:
+        lista_tic = [
+            f"TIC {arg}" if not arg.upper().startswith("TIC") else arg
+            for arg in args.tic_ids
+        ]
+        print(f"  MODO: IDs TIC personalizados ({len(lista_tic)} estrellas)")
+        for tic in lista_tic:
+            print(f"    • {tic}")
+
+    # ── Modo 3: Lista predeterminada ──────────────────────────────────────────
     else:
         lista_tic = ESTRELLAS_PREDETERMINADAS
-        print(f"  Estrellas a analizar (lista predeterminada):")
+        print("  MODO: Lista predeterminada")
+        for tic in lista_tic:
+            print(f"    • {tic}")
 
-    for tic in lista_tic:
-        print(f"    • {tic}")
     print()
-
-    # Registrar tiempo de inicio
-    t_inicio = time.time()
 
     # Ejecutar el pipeline completo
     df_resultados = analizar_y_exportar(lista_tic, ruta_csv=RUTA_CSV_SALIDA)
@@ -119,7 +212,6 @@ def main():
     t_total = time.time() - t_inicio
     print(f"\n  Tiempo total de análisis: {t_total:.1f} segundos")
 
-    # Mostrar resumen final
     resumen_final(df_resultados)
 
 
